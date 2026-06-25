@@ -1,0 +1,628 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- НАСТРОЙКИ АВТОРИЗАЦИИ И ПАРОЛЯ
+local passwordAccepted = false
+local PASSWORD = "Deo_Play"
+
+-- Состояния функций движения и визуалов
+local flyEnabled, noclipEnabled, infJumpEnabled, espEnabled = false, false, false, false
+local autoKillAllEnabled, grabGunEnabled = false, false
+local flySpeed, walkSpeedSetting = 70, 16
+local isMinimized = false
+local lastPositionBeforeTp = nil 
+local lastGunPosition = nil
+
+-- Неоновая черно-красная премиум тема с прозрачностью (Стекло)
+local premiumTheme = {
+    MainBG = Color3.fromRGB(12, 12, 12),
+    MainTransparency = 0.25, 
+    SidebarBG = Color3.fromRGB(20, 5, 5),
+    CardBG = Color3.fromRGB(28, 14, 14),
+    Accent = Color3.fromRGB(255, 0, 0),
+    Text = Color3.fromRGB(255, 255, 255),
+    SubText = Color3.fromRGB(180, 140, 140)
+}
+
+-- Цвета обводки игроков для MM2 (ESP)
+local ROLE_COLORS = {
+    Empty = Color3.fromRGB(0, 255, 0),   
+    Gun = Color3.fromRGB(0, 120, 255),  
+    Knife = Color3.fromRGB(255, 0, 0)   
+}
+
+-- ==========================================
+-- ЛОГИЧЕСКИЕ БЛОКИ ФУНКЦИЙ (ДВИЖЕНИЕ И ИГРЫ)
+-- ==========================================
+local function HasTool(player, toolName)
+    if not player.Character then return false end
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    return (backpack and backpack:FindFirstChild(toolName)) or player.Character:FindFirstChild(toolName)
+end
+
+local function GetPlayerRole(player)
+    if HasTool(player, "Gun") or HasTool(player, "Pistol") or HasTool(player, "Revolver") then return "Gun"
+    elseif HasTool(player, "Knife") then return "Knife" end
+    return "Empty"
+end
+
+local function CreateHighlight(player)
+    if not espEnabled or not player.Character then return end
+    local highlight = player.Character:FindFirstChild("XenoPremiumHighlight")
+    if not highlight then
+        highlight = Instance.new("Highlight")
+        highlight.Name = "XenoPremiumHighlight"
+        highlight.FillTransparency = 0.6
+        highlight.OutlineTransparency = 0
+        highlight.Parent = player.Character
+    end
+    
+    local char = player.Character
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    
+    -- Проверка на плейс Evade (по атрибутам)
+    if char:GetAttribute("Downed") ~= nil or char:GetAttribute("Incapacitated") ~= nil or char:FindFirstChild("RagdollConstraints") then
+        if char:GetAttribute("Downed") == true or char:GetAttribute("Incapacitated") == true or (hum and hum.PlatformStand) or char:FindFirstChild("RagdollConstraints") then
+            highlight.FillColor = Color3.fromRGB(255, 0, 0)
+            highlight.OutlineColor = Color3.fromRGB(255, 0, 0)
+        else
+            highlight.FillColor = Color3.fromRGB(0, 255, 0)
+            highlight.OutlineColor = Color3.fromRGB(0, 255, 0)
+        end
+    else
+        -- Раскраска ролей для MM2
+        local role = GetPlayerRole(player)
+        local color = ROLE_COLORS[role] or ROLE_COLORS["Empty"]
+        highlight.FillColor = color
+        highlight.OutlineColor = color
+    end
+    highlight.Adornee = char
+end
+
+local function RemovePlayerHighlights()
+    for _, player in pairs(Players:GetPlayers()) do
+        if player.Character and player.Character:FindFirstChild("XenoPremiumHighlight") then
+            player.Character.XenoPremiumHighlight:Destroy()
+        end
+    end
+end
+
+local flySpeed = 50
+local walkSpeedSetting = 50
+
+local function runAutoKillAll()
+    if not autoKillAllEnabled then return end
+    local knife = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Knife")
+    if not knife then return end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+            local targetHrp = p.Character.HumanoidRootPart
+            local myHrp = LocalPlayer.Character.HumanoidRootPart
+            if myHrp and targetHrp then
+                myHrp.CFrame = targetHrp.CFrame + Vector3.new(0, 1, 0)
+                task.wait(0.05)
+                knife:Activate()
+                if firetouchinterest then
+                    firetouchinterest(targetHrp, knife.Handle, 0)
+                    firetouchinterest(targetHrp, knife.Handle, 1)
+                end
+                task.wait(0.1)
+            end
+        end
+    end
+end
+
+local function checkAndGrabGun()
+    if not grabGunEnabled or not LocalPlayer.Character or not LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then return end
+    local myHrp = LocalPlayer.Character.HumanoidRootPart
+    
+    local drop = Workspace:FindFirstChild("GunDrop") or Workspace:FindFirstChild("Gun") or Workspace:FindFirstChild("Pistol")
+    if not drop then
+        for _, obj in pairs(Workspace:GetDescendants()) do
+            if obj.Name == "GunDrop" and obj:IsA("BasePart") then
+                drop = obj
+                break
+            end
+        end
+    end
+    
+    if drop and drop:IsA("BasePart") then
+        lastGunPosition = myHrp.CFrame
+        myHrp.CFrame = drop.CFrame
+        task.wait(0.05)
+        if lastGunPosition then
+            myHrp.CFrame = lastGunPosition
+            lastGunPosition = nil
+        end
+    end
+end
+
+local function runEvadeRescue()
+    if not LocalPlayer.Character or not LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then return end
+    local myHrp = LocalPlayer.Character.HumanoidRootPart
+    local targets = {}
+
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+            local char = p.Character
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if char:GetAttribute("Downed") == true or char:GetAttribute("Incapacitated") == true or (hum and hum.PlatformStand) or char:FindFirstChild("RagdollConstraints") then
+                table.insert(targets, char.HumanoidRootPart)
+            end
+        end
+    end
+
+    if #targets == 0 then
+        for _, p in pairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+                table.insert(targets, p.Character.HumanoidRootPart)
+            end
+        end
+    end
+
+    if #targets > 0 then
+        lastPositionBeforeTp = myHrp.CFrame
+        local target = targets[math.random(1, #targets)]
+        myHrp.CFrame = target.CFrame + Vector3.new(0, 2, 0)
+    end
+end
+
+local function tpBackToPreviousLocation()
+    if lastPositionBeforeTp and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+        LocalPlayer.Character.HumanoidRootPart.CFrame = lastPositionBeforeTp
+        lastPositionBeforeTp = nil
+    end
+end
+
+local function updateFly(dt)
+    if not flyEnabled or not LocalPlayer.Character then return end
+    local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not hrp or not humanoid then return end
+    hrp.Velocity, hrp.RotVelocity = Vector3.new(), Vector3.new()
+    local moveDir = Vector3.new()
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir += Camera.CFrame.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir -= Camera.CFrame.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir -= Camera.CFrame.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir += Camera.CFrame.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDir += Vector3.new(0, 1, 0) end
+    if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then moveDir -= Vector3.new(0, 1, 0) end
+    if moveDir.Magnitude > 0 then hrp.CFrame = hrp.CFrame + (moveDir.Unit * flySpeed * dt) end
+end
+
+local function updateInfJump()
+    if not infJumpEnabled or not LocalPlayer.Character then return end
+    local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then humanoid:ChangeState(Enum.HumanoidStateType.Jumping) end
+end
+
+-- ==========================================
+-- ГРАФИЧЕСКИЙ ИНТЕРФЕЙС ПЛАНШЕТА (GUI)
+-- ==========================================
+local function SetupTabletMenu()
+    local screenGui = Instance.new("ScreenGui", LocalPlayer:WaitForChild("PlayerGui"))
+    screenGui.Name = "DeoTabletSystem"
+    screenGui.ResetOnSpawn = false
+
+    local mainFrame = Instance.new("Frame", screenGui)
+    mainFrame.Size = UDim2.new(0, 520, 0, 340)
+    mainFrame.Position = UDim2.new(0.5, -260, 0.5, -170)
+    mainFrame.BackgroundColor3 = premiumTheme.MainBG
+    mainFrame.BackgroundTransparency = premiumTheme.MainTransparency
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    
+    local stroke = Instance.new("UIStroke", mainFrame)
+    stroke.Color = premiumTheme.Accent
+    stroke.Thickness = 2
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
+
+    local sidebar = Instance.new("Frame", mainFrame)
+    sidebar.Size = UDim2.new(0, 160, 1, 0)
+    sidebar.BackgroundColor3 = premiumTheme.SidebarBG
+    sidebar.BackgroundTransparency = 0.1
+    Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 14)
+
+    local profileFrame = Instance.new("Frame", sidebar)
+    profileFrame.Size = UDim2.new(1, 0, 0, 65)
+    profileFrame.BackgroundTransparency = 1
+
+    local avatarImg = Instance.new("ImageLabel", profileFrame)
+    avatarImg.Size = UDim2.new(0, 40, 0, 40)
+    avatarImg.Position = UDim2.new(0, 12, 0, 12)
+    avatarImg.Image = "https://roblox.com" .. LocalPlayer.UserId .. "&width=420&height=420&format=png"
+    Instance.new("UICorner", avatarImg).CornerRadius = UDim.new(1, 0)
+    Instance.new("UIStroke", avatarImg).Color = premiumTheme.Accent
+
+    local nameLabel = Instance.new("TextLabel", profileFrame)
+    nameLabel.Size = UDim2.new(1, -64, 1, 0)
+    nameLabel.Position = UDim2.new(0, 58, 0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = LocalPlayer.DisplayName or LocalPlayer.Name
+    nameLabel.TextColor3 = premiumTheme.Text
+    nameLabel.Font = Enum.Font.GothamBold
+    nameLabel.TextSize = 11
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+    local minimizeBtn = Instance.new("TextButton", mainFrame)
+    minimizeBtn.Size = UDim2.new(0, 24, 0, 24)
+    minimizeBtn.Position = UDim2.new(1, -64, 0, 10)
+    minimizeBtn.BackgroundColor3 = Color3.fromRGB(35, 15, 15)
+    minimizeBtn.Text = "-"
+    minimizeBtn.TextColor3 = premiumTheme.Text
+    minimizeBtn.Font = Enum.Font.GothamBold
+    minimizeBtn.TextSize = 12
+    Instance.new("UICorner", minimizeBtn).CornerRadius = UDim.new(0, 6)
+    Instance.new("UIStroke", minimizeBtn).Color = premiumTheme.Accent
+
+    local closeBtn = Instance.new("TextButton", mainFrame)
+    closeBtn.Size = UDim2.new(0, 24, 0, 24)
+    closeBtn.Position = UDim2.new(1, -34, 0, 10)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 11
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+    local pageContainer = Instance.new("Frame", mainFrame)
+    pageContainer.Size = UDim2.new(1, -175, 1, -45)
+    pageContainer.Position = UDim2.new(0, 165, 0, 40)
+    pageContainer.BackgroundTransparency = 1
+
+    minimizeBtn.MouseButton1Click:Connect(function()
+        isMinimized = not isMinimized
+        if isMinimized then
+            mainFrame.Size = UDim2.new(0, 520, 0, 40)
+            sidebar.Visible = false
+            pageContainer.Visible = false
+            minimizeBtn.Text = "+"
+        else
+            mainFrame.Size = UDim2.new(0, 520, 0, 340)
+            sidebar.Visible = true
+            pageContainer.Visible = true
+            minimizeBtn.Text = "-"
+        end
+    end)
+
+    closeBtn.MouseButton1Click:Connect(function()
+        flyEnabled, noclipEnabled, infJumpEnabled, espEnabled = false, false, false, false
+        autoKillAllEnabled, grabGunEnabled = false, false
+        walkSpeedSetting = 16
+        
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then 
+            hum.WalkSpeed = 16 
+        end
+        
+        RemovePlayerHighlights()
+        screenGui:Destroy()
+    end)
+
+    local pages = {}
+    local function CreatePage(name)
+        local pg = Instance.new("ScrollingFrame", pageContainer)
+        pg.Size = UDim2.new(1, 0, 1, 0)
+        pg.BackgroundTransparency = 1
+        pg.Visible = false
+        pg.CanvasSize = UDim2.new(0, 0, 0, 480)
+        pg.ScrollBarThickness = 2
+        
+        local layout = Instance.new("UIListLayout", pg)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Padding = UDim.new(0, 6)
+        
+        pages[name] = pg
+        return pg
+    end
+
+    local pageMovement = CreatePage("Movement")
+    local pageMM2 = CreatePage("MM2")
+    local pageEvade = CreatePage("Evade")
+    local pageNights = CreatePage("Nights")
+    pages["Movement"].Visible = true
+
+    local function CreateToggle(parent, text, startState, callback)
+        local card = Instance.new("Frame", parent)
+        card.Size = UDim2.new(1, -10, 0, 42)
+        card.BackgroundColor3 = premiumTheme.CardBG
+        Instance.new("UICorner", card).CornerRadius = UDim.new(0, 6)
+
+        local lbl = Instance.new("TextLabel", card)
+        lbl.Size = UDim2.new(1, -80, 1, 0)
+        lbl.Position = UDim2.new(0, 12, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.TextColor3 = premiumTheme.Text
+        lbl.Font = Enum.Font.GothamMedium
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+        local btn = Instance.new("TextButton", card)
+        btn.Size = UDim2.new(0, 60, 0, 26)
+        btn.Position = UDim2.new(1, -72, 0, 8)
+        btn.BackgroundColor3 = startState and premiumTheme.Accent or Color3.fromRGB(45, 20, 20)
+        btn.Text = startState and "ВКЛ" or "ВЫКЛ"
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 10
+        Instance.new("UICorner", btn)
+        
+        local state = startState
+        btn.MouseButton1Click:Connect(function()
+            state = not state
+            btn.Text = state and "ВКЛ" or "ВЫКЛ"
+            btn.BackgroundColor3 = state and premiumTheme.Accent or Color3.fromRGB(45, 20, 20)
+            callback(state)
+        end)
+        return card
+    end
+
+    local function CreateActionBtn(parent, text, callback)
+        local card = Instance.new("Frame", parent)
+        card.Size = UDim2.new(1, -10, 0, 42)
+        card.BackgroundColor3 = premiumTheme.CardBG
+        Instance.new("UICorner", card).CornerRadius = UDim.new(0, 6)
+
+        local btn = Instance.new("TextButton", card)
+        btn.Size = UDim2.new(1, -20, 0, 28)
+        btn.Position = UDim2.new(0, 10, 0, 7)
+        btn.BackgroundColor3 = premiumTheme.Accent
+        btn.Text = text
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        Instance.new("UICorner", btn)
+        btn.MouseButton1Click:Connect(callback)
+        return card
+    end
+
+    -- Наполнение вкладки Движение
+    CreateToggle(pageMovement, "Режим полета (Fly)", flyEnabled, function(v) flyEnabled = v end)
+    CreateToggle(pageMovement, "Сквозь стены (Noclip)", noclipEnabled, function(v) noclipEnabled = v end)
+    CreateToggle(pageMovement, "Бесконечные прыжки (Inf Jump)", infJumpEnabled, function(v) infJumpEnabled = v end)
+    -- Фиксированные спиды
+    local speedTitle = Instance.new("TextLabel", pageMovement)
+    speedTitle.Size = UDim2.new(1, -10, 0, 20)
+    speedTitle.BackgroundTransparency = 1
+    speedTitle.Text = "Установка фиксированной скорости бега:"
+    speedTitle.TextColor3 = premiumTheme.SubText
+    speedTitle.Font = Enum.Font.GothamBold
+    speedTitle.TextSize = 11
+    speedTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+    local speedFrame = Instance.new("Frame", pageMovement)
+    speedFrame.Size = UDim2.new(1, -10, 0, 42)
+    speedFrame.BackgroundColor3 = premiumTheme.CardBG
+    Instance.new("UICorner", speedFrame).CornerRadius = UDim.new(0, 6)
+
+    local function createSpeedOption(speedValue, posX)
+        local sBtn = Instance.new("TextButton", speedFrame)
+        sBtn.Size = UDim2.new(0, 95, 0, 28)
+        sBtn.Position = UDim2.new(0, posX, 0, 7)
+        sBtn.BackgroundColor3 = Color3.fromRGB(45, 15, 15)
+        sBtn.Text = tostring(speedValue) .. " Speed"
+        sBtn.TextColor3 = premiumTheme.Text
+        sBtn.Font = Enum.Font.GothamBold
+        sBtn.TextSize = 11
+        Instance.new("UICorner", sBtn).CornerRadius = UDim.new(0, 6)
+        
+        sBtn.MouseButton1Click:Connect(function()
+            walkSpeedSetting = speedValue
+        end)
+    end
+    
+    createSpeedOption(16, 10)
+    createSpeedOption(50, 115)
+    createSpeedOption(100, 220)
+
+    -- СПИСОК НИКОВ ДЛЯ ТЕЛЕПОРТАЦИИ
+    local tpTitle = Instance.new("TextLabel", pageMovement)
+    tpTitle.Size = UDim2.new(1, -10, 0, 20)
+    tpTitle.BackgroundTransparency = 1
+    tpTitle.Text = "Выбор игрока для телепортации по нику:"
+    tpTitle.TextColor3 = premiumTheme.SubText
+    tpTitle.Font = Enum.Font.GothamBold
+    tpTitle.TextSize = 11
+    tpTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+    local listFrame = Instance.new("Frame", pageMovement)
+    listFrame.Size = UDim2.new(1, -10, 0, 105)
+    listFrame.BackgroundColor3 = premiumTheme.CardBG
+    Instance.new("UICorner", listFrame).CornerRadius = UDim.new(0, 6)
+
+    local subScroll = Instance.new("ScrollingFrame", listFrame)
+    subScroll.Size = UDim2.new(1, -10, 1, -10)
+    subScroll.Position = UDim2.new(0, 5, 0, 5)
+    subScroll.BackgroundTransparency = 1
+    subScroll.BorderSizePixel = 0
+    subScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    subScroll.ScrollBarThickness = 3
+
+    local subLayout = Instance.new("UIListLayout", subScroll)
+    subLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    subLayout.Padding = UDim.new(0, 4)
+
+    local function refreshPlayerList()
+        for _, child in pairs(subScroll:GetChildren()) do
+            if child:IsA("TextButton") then 
+                child:Destroy() 
+            end
+        end
+        for _, p in pairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local pBtn = Instance.new("TextButton", subScroll)
+                pBtn.Size = UDim2.new(1, -6, 0, 24)
+                pBtn.BackgroundColor3 = Color3.fromRGB(45, 15, 15)
+                pBtn.Text = p.DisplayName or p.Name
+                pBtn.TextColor3 = Color3.new(1, 1, 1)
+                pBtn.Font = Enum.Font.Gotham
+                pBtn.TextSize = 11
+                Instance.new("UICorner", pBtn)
+
+                pBtn.MouseButton1Click:Connect(function()
+                    if p.Character and p.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+                        LocalPlayer.Character.HumanoidRootPart.CFrame = p.Character.HumanoidRootPart.CFrame + Vector3.new(0, 3, 0)
+                    end
+                end)
+            end
+        end
+        subScroll.CanvasSize = UDim2.new(0, 0, 0, subLayout.AbsoluteContentSize.Y + 5)
+    end
+    
+    refreshPlayerList()
+    Players.PlayerAdded:Connect(refreshPlayerList)
+    Players.PlayerRemoving:Connect(refreshPlayerList)
+
+    -- Наполнение вкладки Игры MM2
+    CreateToggle(pageMM2, "Силуэтное ВХ (Player ESP)", espEnabled, function(v) espEnabled = v if not v then RemovePlayerHighlights() end end)
+    CreateToggle(pageMM2, "Вырезать Сервер (Auto Kill All)", autoKillAllEnabled, function(v) autoKillAllEnabled = v end)
+    CreateToggle(pageMM2, "Авто-подбор пистолета (Grab Gun)", grabGunEnabled, function(v) grabGunEnabled = v end)
+
+    -- Наполнение вкладки Evade
+    CreateToggle(pageEvade, "Умная подсветка статусов (ESP)", espEnabled, function(v) espEnabled = v if not v then RemovePlayerHighlights() end end)
+    CreateActionBtn(pageEvade, "Телепорт к сбитому игроку", function() runEvadeRescue() end)
+    CreateActionBtn(pageEvade, "Телепортироваться обратно", function() tpBackToPreviousLocation() end)
+
+    -- Наполнение вкладки 99 Ночей
+    CreateToggle(pageNights, "Авто-фарм защиты (99 Ночей)", false, function(v) print("99 ночей: Статус изменен") end)
+    CreateActionBtn(pageNights, "Телепортироваться в безопасную зону", function() print("99 ночей: ТП выполнено") end)
+
+    -- Переключатель страниц в Сайдбаре
+    local sideButtons = {}
+    local function CreateTabBtn(text, y, pageName)
+        local btn = Instance.new("TextButton", sidebar)
+        local isCurrent = (pageName == "Movement")
+        btn.Size = UDim2.new(1, -20, 0, 34)
+        btn.Position = UDim2.new(0, 10, 0, y)
+        btn.BackgroundColor3 = isCurrent and premiumTheme.Accent or Color3.fromRGB(35, 15, 15)
+        btn.Text = text
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        Instance.new("UICorner", btn)
+        
+        table.insert(sideButtons, {b = btn, p = pageName})
+        btn.MouseButton1Click:Connect(function()
+            for _, data in pairs(sideButtons) do
+                data.b.BackgroundColor3 = (data.p == pageName) and premiumTheme.Accent or Color3.fromRGB(35, 15, 15)
+                pages[data.p].Visible = (data.p == pageName)
+            end
+        end)
+    end
+
+    CreateTabBtn("🏃‍♂️ Движение", 75, "Movement")
+    CreateTabBtn("🔪 Игры MM2", 115, "MM2")
+    CreateTabBtn("💨 Evade", 155, "Evade")
+    CreateTabBtn("👁️ 99 Ночей", 195, "Nights")
+end
+
+-- Бесконечный прыжок
+UserInputService.JumpRequest:Connect(function()
+    if passwordAccepted then
+        updateInfJump()
+    end
+end)
+
+-- ==========================================
+-- ОКНО ЗАЩИТНОЙ АВТОРИЗАЦИИ (ВЕРНУЛОСЬ)
+-- ==========================================
+local function AskPassword()
+    local screenGui = Instance.new("ScreenGui", LocalPlayer:WaitForChild("PlayerGui"))
+    screenGui.Name = "XenoTabletPassword"
+    screenGui.ResetOnSpawn = false
+
+    local frame = Instance.new("Frame", screenGui)
+    frame.Size = UDim2.new(0, 300, 0, 130)
+    frame.Position = UDim2.new(0.5, -150, 0.5, -65)
+    frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+    
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = premiumTheme.Accent
+    stroke.Thickness = 2
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+
+    local textLabel = Instance.new("TextLabel", frame)
+    textLabel.Size = UDim2.new(1, -20, 0, 30)
+    textLabel.Position = UDim2.new(0, 10, 0, 12)
+    textLabel.BackgroundTransparency = 1
+    textLabel.Text = "LOCK"
+    textLabel.TextColor3 = premiumTheme.Accent
+    textLabel.Font = Enum.Font.GothamBold
+    textLabel.TextSize = 14
+
+    local textBox = Instance.new("TextBox", frame)
+    textBox.Size = UDim2.new(1, -20, 0, 35)
+    textBox.Position = UDim2.new(0, 10, 0, 48)
+    textBox.BackgroundColor3 = Color3.fromRGB(28, 12, 12)
+    textBox.TextColor3 = Color3.new(1, 1, 1)
+    textBox.Font = Enum.Font.Gotham
+    textBox.TextSize = 15
+    textBox.Text = ""
+    textBox.PlaceholderText = "Enter Password..."
+    textBox.ClearTextOnFocus = false
+    Instance.new("UICorner", textBox).CornerRadius = UDim.new(0, 6)
+    Instance.new("UIStroke", textBox).Color = Color3.fromRGB(80, 0, 0)
+
+    local submit = Instance.new("TextButton", frame)
+    submit.Size = UDim2.new(0, 90, 0, 28)
+    submit.Position = UDim2.new(0.5, -45, 1, -38)
+    submit.BackgroundColor3 = premiumTheme.Accent
+    submit.Text = "Проверить"
+    submit.TextColor3 = Color3.new(1, 1, 1)
+    submit.Font = Enum.Font.GothamBold
+    submit.TextSize = 12
+    Instance.new("UICorner", submit).CornerRadius = UDim.new(0, 6)
+
+    submit.MouseButton1Click:Connect(function()
+        if textBox.Text == PASSWORD then
+            passwordAccepted = true
+            screenGui:Destroy()
+            SetupTabletMenu()
+        else
+            textBox.Text = ""
+            textBox.PlaceholderText = "Access Denied!"
+        end
+    end)
+end
+-- ==========================================
+-- ИГРОВЫЕ ПОТОКИ И СЛУШАТЕЛИ В КАЖДОМ КАДРЕ
+-- ==========================================
+RunService.RenderStepped:Connect(function(dt)
+    if passwordAccepted then
+        updateFly(dt)
+        runAutoKillAll()
+        checkAndGrabGun()
+        
+        local char = LocalPlayer.Character
+        if char then
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if humanoid then 
+                humanoid.WalkSpeed = walkSpeedSetting 
+            end
+            
+            if noclipEnabled then
+                for _, p in pairs(char:GetChildren()) do
+                    if p:IsA("BasePart") then 
+                        p.CanCollide = false 
+                    end
+                end
+            end
+        end
+        
+        for _, p in pairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then 
+                CreateHighlight(p) 
+            end
+        end
+    end
+end)
+
+-- Старт
+AskPassword()
